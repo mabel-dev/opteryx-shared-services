@@ -38,6 +38,18 @@ whether the stream was cleanly terminated (a final message with
 `more_body=False`), and reports a distinct status and detail when it was not.
 That is the signal a "200 but the client got nothing" incident needs.
 
+WHY AN ERROR RESPONSE CARRIES ITS REASON
+----------------------------------------
+A route's `HTTPException` is rendered into an ordinary response by FastAPI
+before it ever reaches here, so for a 4xx/5xx the only place the reason exists
+is the response body. Until 0.3.8 such a response was audited as "okay" -- a
+400 that said "okay", with nothing anywhere saying why it was refused. So for a
+status of 400 or more the first `ERROR_BODY_LIMIT` bytes of the body are kept
+and the reason read out of them (see `_reason_from_body`): a string `detail`
+verbatim, a validation-error list as `loc: msg` pairs WITHOUT the `input` each
+entry quotes (that input can be a credential), anything else as `HTTP <status>`.
+The client was sent that body anyway; this only keeps it for the audit record.
+
 It also does not swallow exceptions into a synthetic empty Response: anything
 that reaches here is recorded and then RE-RAISED, so Starlette's own
 `ServerErrorMiddleware` (which wraps this entire stack) turns it into a real
@@ -60,6 +72,56 @@ from starlette.requests import Request
 from opteryx_shared_services.logging import get_logger
 
 logger = get_logger()
+
+# How much of an error response's body is kept to find its reason, and how long
+# the reason may be once found. Error bodies are small; a body over the limit is
+# not parsed, its reason is just "HTTP <status>".
+ERROR_BODY_LIMIT = 8192
+DETAIL_LIMIT = 500
+
+
+def _reason_from_body(status: int, content_type: str, body: bytes) -> str:
+    """Why an error response was an error, read from what the client was sent.
+
+    Never quotes a validation error's `input`: pydantic echoes the offending
+    value there, and request bodies carry credentials (CREATE SECRET binds
+    through `parameters`).
+    """
+    fallback = f"HTTP {status}"
+    if not body or len(body) > ERROR_BODY_LIMIT:
+        return fallback
+    if "json" in content_type:
+        try:
+            document = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return fallback
+        detail = document.get("detail") if isinstance(document, dict) else None
+        if isinstance(detail, str) and detail.strip():
+            reason = detail.strip()
+        elif isinstance(detail, list) and detail:
+            parts = []
+            for item in detail:
+                if not isinstance(item, dict):
+                    continue
+                loc = ".".join(str(x) for x in item.get("loc") or ())
+                msg = str(item.get("msg") or "")
+                parts.append(f"{loc}: {msg}" if loc else msg)
+            reason = "; ".join(p for p in parts if p)
+        else:
+            reason = ""
+    elif content_type.startswith("text/plain"):
+        try:
+            reason = body.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            reason = ""
+    else:
+        reason = ""
+    if not reason:
+        return fallback
+    if len(reason) > DETAIL_LIMIT:
+        reason = reason[: DETAIL_LIMIT - 1] + "\u2026"
+    return reason
+
 
 __all__ = ["AuditMiddleware", "unverified_claims"]
 
@@ -123,14 +185,33 @@ class AuditMiddleware:
 
         request = Request(scope, receive=receive)
         start = time.time()
-        state = {"status": None, "bytes_sent": 0, "body_started": False, "completed": False}
+        state = {
+            "status": None,
+            "bytes_sent": 0,
+            "body_started": False,
+            "completed": False,
+            "content_type": "",
+            # The start of an error response's body, for its reason; None
+            # unless the status is an error.
+            "error_body": None,
+        }
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 state["status"] = message["status"]
                 state["body_started"] = True
+                if message["status"] >= 400:
+                    state["error_body"] = bytearray()
+                    for name, value in message.get("headers") or ():
+                        if name.lower() == b"content-type":
+                            state["content_type"] = value.decode("latin-1").lower()
             elif message["type"] == "http.response.body":
-                state["bytes_sent"] += len(message.get("body", b""))
+                chunk = message.get("body", b"")
+                state["bytes_sent"] += len(chunk)
+                kept = state["error_body"]
+                if kept is not None and len(kept) <= ERROR_BODY_LIMIT:
+                    # One byte past the limit is enough to know it was over.
+                    kept += chunk[: ERROR_BODY_LIMIT + 1 - len(kept)]
                 if not message.get("more_body", False):
                     state["completed"] = True
             await send(message)
@@ -178,7 +259,11 @@ class AuditMiddleware:
                 f"incomplete response: only {state['bytes_sent']} bytes sent, stream not terminated"
             )
 
-        return state["status"] or 0, "okay"
+        status = state["status"] or 0
+        if status >= 400:
+            body = bytes(state["error_body"] or b"")
+            return status, _reason_from_body(status, state["content_type"], body)
+        return status, "okay"
 
     def _record(self, request: Request, scope, state, transport_error, start) -> None:
         duration_ms = int((time.time() - start) * 1000)

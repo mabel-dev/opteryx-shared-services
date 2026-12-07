@@ -124,6 +124,119 @@ def test_a_response_that_dies_mid_stream_is_not_recorded_as_a_clean_200(audited)
     assert "the compressor died" in record["detail"]
 
 
+# --- an error response says why ---------------------------------------------
+# A route's HTTPException reaches the middleware as an ordinary rendered
+# response, so the reason is only in the body. A 400 audited as "okay" left a
+# first-time user's refused submissions with no reason anywhere.
+
+
+def _json(status, document):
+    from starlette.responses import JSONResponse
+
+    return lambda request: JSONResponse(document, status_code=status)
+
+
+def test_an_error_response_records_its_detail_not_okay(audited):
+    client, records = audited(_json(400, {"detail": "Column 'date' does not exist"}))
+
+    client.post("/thing")
+
+    assert records[0]["status"] == 400
+    assert records[0]["detail"] == "Column 'date' does not exist"
+
+
+def test_a_validation_error_list_never_quotes_its_input(audited):
+    secret = "AKIA-SHOULD-NEVER-BE-LOGGED"
+    errors = [
+        {
+            "type": "string_type",
+            "loc": ["body", "parameters", "key"],
+            "msg": "Input should be a valid string",
+            "input": secret,
+        },
+        {
+            "type": "missing",
+            "loc": ["body", "sql_text"],
+            "msg": "Field required",
+            "input": {"k": secret},
+        },
+    ]
+    client, records = audited(_json(422, {"detail": errors}))
+
+    client.post("/thing")
+
+    detail = records[0]["detail"]
+    assert secret not in detail
+    assert (
+        detail
+        == "body.parameters.key: Input should be a valid string; body.sql_text: Field required"
+    )
+
+
+def test_a_plain_text_error_body_is_its_reason(audited):
+    client, records = audited(lambda request: PlainTextResponse("Not Found", status_code=404))
+
+    client.get("/thing")
+
+    assert records[0]["detail"] == "Not Found"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        lambda request: PlainTextResponse("", status_code=403),
+        lambda request: PlainTextResponse("<html/>", status_code=502, media_type="text/html"),
+        lambda request: PlainTextResponse(
+            "{not json", status_code=400, media_type="application/json"
+        ),
+        lambda request: PlainTextResponse(
+            '{"error": "x"}', status_code=409, media_type="application/json"
+        ),
+    ],
+)
+def test_an_error_without_a_readable_reason_is_its_status_never_okay(audited, response):
+    client, records = audited(response)
+
+    resp = client.get("/thing")
+
+    assert records[0]["detail"] == f"HTTP {resp.status_code}"
+
+
+def test_a_long_reason_is_truncated(audited):
+    from opteryx_shared_services.audit import DETAIL_LIMIT
+
+    client, records = audited(_json(400, {"detail": "x" * 5000}))
+
+    client.post("/thing")
+
+    assert len(records[0]["detail"]) == DETAIL_LIMIT
+    assert records[0]["detail"].endswith("\u2026")
+
+
+def test_an_oversized_error_body_is_not_parsed(audited):
+    from opteryx_shared_services.audit import ERROR_BODY_LIMIT
+
+    client, records = audited(_json(400, {"detail": "y" * (ERROR_BODY_LIMIT * 2)}))
+
+    client.post("/thing")
+
+    assert records[0]["detail"] == "HTTP 400"
+
+
+def test_a_streamed_error_body_is_assembled(audited):
+    async def chunks():
+        yield b'{"detail": "split '
+        yield b'across chunks"}'
+
+    client, records = audited(
+        lambda request: StreamingResponse(chunks(), status_code=400, media_type="application/json")
+    )
+
+    client.get("/thing")
+
+    assert records[0]["detail"] == "split across chunks"
+
+
 def test_a_handled_exception_reports_the_exception_not_a_truncation(audited):
     """Starlette's ServerErrorMiddleware renders a complete 500 and re-raises,
     so an exception reaching us does NOT imply the client got a broken response.
