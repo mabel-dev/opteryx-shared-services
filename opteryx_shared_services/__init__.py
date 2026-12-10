@@ -18,6 +18,8 @@ had silently diverged there:
   service reads, and the matrix of what each one refuses in each mode.
 - ``opteryx_shared_services.usernames`` -- the username rule: which names may
   be created, and the lowercase form they are stored and compared as.
+- ``opteryx_shared_services.job_results`` -- where a job's results are stored,
+  how long they are kept, and who may read them.
 
 Nothing is imported here. A service that needs only configuration must not pay
 for a Firestore, GCS or Secret Manager import it never uses, so each capability
@@ -30,6 +32,7 @@ is imported by name::
     from opteryx_shared_services.billing import allowance, block, plans
     from opteryx_shared_services import platform_mode
     from opteryx_shared_services.usernames import validate_username
+    from opteryx_shared_services import job_results
 """
 
 from importlib.metadata import PackageNotFoundError
