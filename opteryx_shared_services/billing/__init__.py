@@ -14,6 +14,8 @@ twice, once at each door. One package, one version number to compare.
 - ``allowance`` -- the free tier's daily allowance: the standard rate cards,
   the ``billing_accounts/{account}/usage/{YYYYMMDD}`` counter every door counts
   onto, and the decision.
+- ``unbilled`` -- which workspaces are free to read, passed to every engine
+  session as ``unbilled_workspaces``.
 
 Pure rules and Firestore reads/writes only -- no web framework, no engine. How a
 refusal is reported (a 402, a ``FlightUnauthorizedError``) and where a check
@@ -23,5 +25,5 @@ project or database.
 
 Nothing is imported here; import the module you need::
 
-    from opteryx_shared_services.billing import allowance, block, plans
+    from opteryx_shared_services.billing import allowance, block, plans, unbilled
 """

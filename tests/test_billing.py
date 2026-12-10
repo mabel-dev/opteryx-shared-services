@@ -303,3 +303,21 @@ def test_cached_account_reads_once_per_ttl():
     assert accounts.cached_account("acct_1", factory) == {"plan": "payg"}
     assert accounts.cached_account("nobody", factory) is None
     assert len(calls) == 2
+
+
+# --- unbilled ----------------------------------------------------------------
+
+from opteryx_shared_services.billing import unbilled  # noqa: E402
+
+
+def test_unbilled_workspaces_are_public_and_job_results():
+    assert unbilled.unbilled_workspaces() == frozenset({"public", "job"})
+
+
+@pytest.mark.parametrize(
+    "workspace, free",
+    [("public", True), ("PUBLIC", True), ("job", True), ("jobs", False), ("demo", False),
+     ("acme", False), ("", False), (None, False)],
+)
+def test_is_unbilled_workspace(workspace, free):
+    assert unbilled.is_unbilled_workspace(workspace) is free
