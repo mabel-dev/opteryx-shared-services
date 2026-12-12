@@ -18,6 +18,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from opteryx_shared_services.audit import AuditMiddleware
+from opteryx_shared_services.audit import resolve_client_ip
 from opteryx_shared_services.audit import unverified_claims
 
 CORE_FIELDS = {"method", "path", "status", "duration_ms", "from", "timestamp"}
@@ -67,7 +68,14 @@ def test_the_payload_is_the_agreed_shape(audited):
 
     client.get("/thing")
 
-    assert set(records[0]) == CORE_FIELDS | {"detail", "client_ip", "user_agent", "host"}
+    assert set(records[0]) == CORE_FIELDS | {
+        "detail",
+        "client_ip",
+        "peer_ip",
+        "user_agent",
+        "host",
+        "referer",
+    }
 
 
 def test_a_clean_response_is_recorded_as_okay(audited):
@@ -82,14 +90,79 @@ def test_a_clean_response_is_recorded_as_okay(audited):
 
 
 def test_the_proxy_header_and_the_real_peer_are_both_recorded(audited):
-    """`from` is what a proxy claims; `client_ip` is the peer the server saw.
-    They differ exactly when it matters."""
+    """`from` is the raw claim, `peer_ip` the socket peer, `client_ip` the
+    resolved originator. A request through one trusted hop carries the peer
+    that hop saw as the last entry."""
     client, records = audited(_ok)
 
     client.get("/thing", headers={"x-forwarded-for": "203.0.113.9"})
 
     assert records[0]["from"] == "203.0.113.9"
-    assert records[0]["client_ip"] != "203.0.113.9"
+    assert records[0]["client_ip"] == "203.0.113.9"
+    assert records[0]["peer_ip"] != "203.0.113.9"
+
+
+def test_a_spoofed_leading_entry_is_not_the_client(audited):
+    client, records = audited(_ok)
+
+    client.get("/thing", headers={"x-forwarded-for": "1.2.3.4, 203.0.113.9"})
+
+    assert records[0]["from"] == "1.2.3.4, 203.0.113.9"
+    assert records[0]["client_ip"] == "203.0.113.9"
+
+
+def test_referer_is_recorded_without_query_or_fragment(audited):
+    client, records = audited(_ok)
+
+    client.get("/thing", headers={"referer": "https://x.example/p/q?token=abc#frag"})
+
+    assert records[0]["referer"] == "https://x.example/p/q"
+
+
+def test_no_referer_is_null(audited):
+    client, records = audited(_ok)
+    client.get("/thing")
+    assert records[0]["referer"] is None
+
+
+def test_resolve_client_ip():
+    r = resolve_client_ip
+    assert r("10.0.0.1", None) == "10.0.0.1"
+    assert r("10.0.0.1", "") == "10.0.0.1"
+    assert r("10.0.0.1", "203.0.113.9") == "203.0.113.9"
+    assert r("10.0.0.1", "1.1.1.1, 203.0.113.9") == "203.0.113.9"
+    # hops=0: the header is not trusted at all
+    assert r("10.0.0.1", "203.0.113.9", trusted_hops=0) == "10.0.0.1"
+    # two trusted hops
+    assert r("10.0.0.1", "9.9.9.9, 203.0.113.9, 198.51.100.7", trusted_hops=2) == "203.0.113.9"
+    # fewer entries than hops: fall back to the peer
+    assert r("10.0.0.1", "203.0.113.9", trusted_hops=2) == "10.0.0.1"
+    # malformed chosen entry: the peer, never the garbage
+    assert r("10.0.0.1", "1.1.1.1, not-an-ip") == "10.0.0.1"
+    # IPv6, canonicalised; ports and brackets; IPv4-mapped
+    assert r(None, "2A06:98C0:3600:0:0:0:0:103") == "2a06:98c0:3600::103"
+    assert r(None, "[2001:db8::1]:443") == "2001:db8::1"
+    assert r(None, "203.0.113.9:5555") == "203.0.113.9"
+    assert r(None, "::ffff:203.0.113.9") == "203.0.113.9"
+    # no peer, no header
+    assert r(None, None) is None
+
+
+def test_trusted_cidrs_are_skipped_leftward():
+    cf = ["172.64.0.0/13"]
+    # client, cloudflare edge (the peer Google saw)
+    assert resolve_client_ip("x", "203.0.113.9, 172.71.126.219", 1, cf) == "203.0.113.9"
+    # an untrusted last entry is never skipped
+    assert resolve_client_ip("x", "172.71.1.1, 203.0.113.9", 1, cf) == "203.0.113.9"
+    # a spoofed trusted-range address left of the real client does not win
+    assert resolve_client_ip("x", "172.71.1.1, 203.0.113.9, 172.71.126.219", 1, cf) == "203.0.113.9"
+
+
+def test_the_environment_configures_trust(monkeypatch):
+    monkeypatch.setenv("OPTERYX_TRUSTED_PROXY_HOPS", "0")
+    assert AuditMiddleware(None).trusted_proxy_hops == 0
+    monkeypatch.setenv("OPTERYX_TRUSTED_PROXY_HOPS", "junk")
+    assert AuditMiddleware(None).trusted_proxy_hops == 1
 
 
 def test_one_record_per_request(audited):

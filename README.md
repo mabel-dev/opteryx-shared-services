@@ -70,6 +70,15 @@ set_log_name("opteryx.worker")
 logger = get_logger()
 ```
 
+**Client IP handling.** `AuditMiddleware` records `peer_ip` (socket peer),
+`client_ip` (originating client, resolved from the right-hand end of
+`X-Forwarded-For`), `from` (the raw header, untrusted, forensics only),
+`user_agent` and `referer` (query string and fragment removed). The default is
+one trusted hop, which is Cloud Run's front end; set `OPTERYX_TRUSTED_PROXY_HOPS`
+(`0` = trust no header) and `OPTERYX_TRUSTED_PROXY_CIDRS` (CDN ranges in front
+of Google) to match a service's topology. Retention and privacy policy for these
+fields: see `odata.opteryx/docs/design/client-telemetry.md`.
+
 **The audit wire format is a cross-service contract.** `xb500.opteryx`'s
 `transform_audit_logs` ingests Cloud Logging entries whose
 `jsonPayload.severity` is `"AUDIT"` into `ops.audit_log`;

@@ -8,15 +8,34 @@ is a cross-service contract in the same way the wire format is. See
 
 THE PAYLOAD
 -----------
-Ten fields, the same for every service::
+The same fields for every service::
 
     method, path, status, duration_ms, from, timestamp   -- the core
     detail                                               -- why, when not "okay"
     jwt_present, jwt_sub                                 -- who
-    client_ip, user_agent, host                          -- from where, really
+    client_ip, peer_ip, user_agent, host, referer        -- from where, really
 
-`from` is the `x-forwarded-for` header, which is what a proxy claims; `client_ip`
-is the peer the server actually saw. They differ exactly when it matters.
+`from` is the raw `x-forwarded-for` header: what the caller and each proxy
+CLAIM, kept verbatim for forensics and never to be trusted. `peer_ip` is the
+socket peer the server saw (behind Cloud Run, Google's link-local proxy).
+`client_ip` is the originating client, resolved by `resolve_client_ip` from the
+right-hand end of `from` using the trusted-proxy configuration, or `None` when
+it cannot be established. `referer` is the Referer with query and fragment
+removed.
+
+CLIENT IP AND SPOOFING
+----------------------
+A caller may send any `X-Forwarded-For` it likes, but every proxy APPENDS the
+peer it saw, so only the entries to the right, written by infrastructure we
+operate or trust, are reliable. Cloud Run's front end appends exactly one entry
+(verified against `odata-opteryx-app-git` logs, 2026-12-12): a request sent
+with `X-Forwarded-For: 1.2.3.4` is logged as `1.2.3.4,<address Google saw>`.
+So the default is ONE trusted hop: `client_ip` is the last entry. Configure with
+`OPTERYX_TRUSTED_PROXY_HOPS` (0 disables header trust, `client_ip` is then the
+peer) and, for a known proxy in front of Google such as Cloudflare,
+`OPTERYX_TRUSTED_PROXY_CIDRS` (comma separated): after the hops, entries inside
+those ranges are skipped leftward until the first address that is not. The
+header is never read from the left.
 
 Anything else a service needs goes through the extension points below rather
 than into a fork of this file: the eight implementations this replaces had
@@ -60,8 +79,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
+import os
 import time
+from urllib.parse import urlsplit
 from typing import Any
 from typing import Callable
 from typing import Dict
@@ -123,7 +145,108 @@ def _reason_from_body(status: int, content_type: str, body: bytes) -> str:
     return reason
 
 
-__all__ = ["AuditMiddleware", "unverified_claims"]
+__all__ = ["AuditMiddleware", "resolve_client_ip", "sanitize_referer", "unverified_claims"]
+
+USER_AGENT_LIMIT = 4096
+REFERER_LIMIT = 2048
+
+
+def _parse_ip(text: str) -> Optional[str]:
+    """Canonical text of an IPv4/IPv6 address, or None. Tolerates a port and
+    brackets; unwraps IPv4-mapped IPv6 so one client is one string."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        text = text[1:].split("]", 1)[0]
+    elif text.count(":") == 1:  # ipv4:port
+        text = text.split(":", 1)[0]
+    text = text.split("%", 1)[0]  # zone id
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return str(ip)
+
+
+def _env_hops() -> int:
+    try:
+        return max(0, int(os.environ.get("OPTERYX_TRUSTED_PROXY_HOPS", "1")))
+    except ValueError:
+        return 1
+
+
+def _env_cidrs() -> list:
+    return [c for c in os.environ.get("OPTERYX_TRUSTED_PROXY_CIDRS", "").split(",") if c.strip()]
+
+
+def _networks(cidrs) -> list:
+    nets = []
+    for cidr in cidrs or ():
+        try:
+            nets.append(ipaddress.ip_network(str(cidr).strip(), strict=False))
+        except ValueError:
+            logger.warning(f"ignoring invalid trusted proxy CIDR {cidr!r}")
+    return nets
+
+
+def resolve_client_ip(
+    peer: Optional[str],
+    forwarded_for: Optional[str],
+    trusted_hops: int = 1,
+    trusted_cidrs=(),
+) -> Optional[str]:
+    """The originating client IP, without trusting what the caller wrote.
+
+    Reads `X-Forwarded-For` from the RIGHT. `trusted_hops` entries are
+    appended by proxies we operate (Cloud Run's front end appends one, the peer
+    it saw), so the entry just beyond them is the first address no trusted
+    proxy vouches for being anything but the real peer. With `trusted_cidrs`,
+    entries inside those networks (a CDN in front of the platform) are skipped
+    leftward until one that is not. Anything malformed, or a header shorter than
+    the hop count, falls back to the socket peer. Never raises.
+    """
+    peer_ip = _parse_ip(peer or "")
+    if trusted_hops <= 0 or not forwarded_for:
+        return peer_ip
+    entries = [e for e in forwarded_for.split(",")]
+    if len(entries) < trusted_hops:
+        return peer_ip
+    nets = _networks(trusted_cidrs)
+    index = len(entries) - trusted_hops
+    while True:
+        candidate = _parse_ip(entries[index])
+        if candidate is None:
+            return peer_ip
+        address = ipaddress.ip_address(candidate)
+        if index > 0 and any(address in net for net in nets):
+            index -= 1
+            continue
+        return candidate
+
+
+def sanitize_referer(value: Optional[str]) -> Optional[str]:
+    """A Referer with its query string, fragment and userinfo removed.
+
+    Those are where tokens and personal data end up. Not a URL (or not http/s)
+    is not kept.
+    """
+    if not value:
+        return None
+    try:
+        parts = urlsplit(value.strip())
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        return f"{parts.scheme}://{host}{parts.path}"[:REFERER_LIMIT]
+    except ValueError:
+        return None
 
 
 def unverified_claims(token: str) -> Optional[Dict[str, Any]]:
@@ -174,9 +297,20 @@ class AuditMiddleware:
     no audit record, and far better than a 500 caused by the auditing itself.
     """
 
-    def __init__(self, app, extra_fields: Optional[Callable[[Request], Dict[str, Any]]] = None):
+    def __init__(
+        self,
+        app,
+        extra_fields: Optional[Callable[[Request], Dict[str, Any]]] = None,
+        trusted_proxy_hops: Optional[int] = None,
+        trusted_proxy_cidrs=None,
+    ):
         self.app = app
         self.extra_fields = extra_fields
+        # Default from the environment, so a fleet service needs no code change.
+        self.trusted_proxy_hops = _env_hops() if trusted_proxy_hops is None else trusted_proxy_hops
+        self.trusted_proxy_cidrs = (
+            _env_cidrs() if trusted_proxy_cidrs is None else list(trusted_proxy_cidrs)
+        )
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -268,18 +402,22 @@ class AuditMiddleware:
     def _record(self, request: Request, scope, state, transport_error, start) -> None:
         duration_ms = int((time.time() - start) * 1000)
         status, detail = self._status_and_detail(state, transport_error)
+        peer_ip = request.client.host if request.client else None
 
         payload: Dict[str, Any] = {
             "method": request.method,
             "path": request.url.path,
             "status": status,
             "duration_ms": duration_ms,
-            # What the proxy claims...
+            # What the caller and proxies claim, verbatim. Not to be trusted.
             "from": request.headers.get("x-forwarded-for", "-"),
-            # ...and the peer the server actually saw.
-            "client_ip": request.client.host if request.client else None,
-            "user_agent": request.headers.get("user-agent", ""),
+            # The peer the server actually saw...
+            "peer_ip": peer_ip,
+            # ...and the originating client, resolved from the trusted end.
+            "client_ip": self._client_ip(request, peer_ip),
+            "user_agent": request.headers.get("user-agent", "")[:USER_AGENT_LIMIT],
             "host": request.headers.get("host", ""),
+            "referer": sanitize_referer(request.headers.get("referer")),
             "timestamp": int(time.time()),
             "detail": detail,
         }
@@ -292,6 +430,18 @@ class AuditMiddleware:
                 payload.setdefault(key, value)
 
         logger.audit(payload)
+
+    def _client_ip(self, request: Request, peer_ip: Optional[str]) -> Optional[str]:
+        try:
+            return resolve_client_ip(
+                peer_ip,
+                request.headers.get("x-forwarded-for"),
+                self.trusted_proxy_hops,
+                self.trusted_proxy_cidrs,
+            )
+        except Exception as exc:  # auditing must never break a request
+            logger.warning(f"client ip resolution failed: {type(exc).__name__}: {exc}")
+            return None
 
     @staticmethod
     def _identity(request: Request, scope) -> Dict[str, Any]:
