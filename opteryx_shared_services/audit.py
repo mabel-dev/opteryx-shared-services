@@ -37,6 +37,12 @@ peer) and, for a known proxy in front of Google such as Cloudflare,
 those ranges are skipped leftward until the first address that is not. The
 header is never read from the left.
 
+`ip_hash` is a keyed pseudonym of `client_ip` (HMAC-SHA256, truncated to 128 bits),
+for long-term statistics once raw addresses are deleted. The key comes from
+`OPTERYX_IP_HASH_KEY` (at least 16 bytes; never logged). With no key the field is
+null: there is no unkeyed fallback. Rotating the key breaks continuity, so rotate
+only deliberately.
+
 Anything else a service needs goes through the extension points below rather
 than into a fork of this file: the eight implementations this replaces had
 diverged into eight payload shapes, of which only the first six fields were
@@ -79,6 +85,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -176,6 +184,34 @@ def _env_hops() -> int:
         return max(0, int(os.environ.get("OPTERYX_TRUSTED_PROXY_HOPS", "1")))
     except ValueError:
         return 1
+
+
+IP_HASH_KEY_ENV = "OPTERYX_IP_HASH_KEY"
+IP_HASH_MIN_KEY_BYTES = 16
+
+
+def ip_hash(ip: Optional[str], key: Optional[bytes]) -> Optional[str]:
+    """A keyed, stable pseudonym for a client address: HMAC-SHA256, 128 bits, hex.
+
+    Stable so that long-term statistics (unique and returning clients) survive the
+    raw address being deleted; keyed so that the 2**32 IPv4 space cannot be
+    enumerated to reverse it. Returns None without a key: there is deliberately no
+    unkeyed fallback, because an unsalted hash of an address is the address.
+    The input is the canonical address `resolve_client_ip` produced.
+    """
+    if not ip or not key:
+        return None
+    return hmac.new(key, ip.encode("ascii", "ignore"), hashlib.sha256).hexdigest()[:32]
+
+
+def _env_ip_hash_key() -> Optional[bytes]:
+    raw = os.environ.get(IP_HASH_KEY_ENV, "").strip().encode("utf-8")
+    if not raw:
+        return None
+    if len(raw) < IP_HASH_MIN_KEY_BYTES:
+        logger.warning(f"{IP_HASH_KEY_ENV} is shorter than {IP_HASH_MIN_KEY_BYTES} bytes: ignored")
+        return None
+    return raw
 
 
 def _env_cidrs() -> list:
@@ -303,8 +339,11 @@ class AuditMiddleware:
         extra_fields: Optional[Callable[[Request], Dict[str, Any]]] = None,
         trusted_proxy_hops: Optional[int] = None,
         trusted_proxy_cidrs=None,
+        ip_hash_key: Optional[bytes] = None,
     ):
         self.app = app
+        # Keyed pseudonym of the client address; None (no key) means no `ip_hash`.
+        self.ip_hash_key = ip_hash_key if ip_hash_key is not None else _env_ip_hash_key()
         self.extra_fields = extra_fields
         # Default from the environment, so a fleet service needs no code change.
         self.trusted_proxy_hops = _env_hops() if trusted_proxy_hops is None else trusted_proxy_hops
@@ -404,6 +443,7 @@ class AuditMiddleware:
         status, detail = self._status_and_detail(state, transport_error)
         peer_ip = request.client.host if request.client else None
 
+        client_ip = self._client_ip(request, peer_ip)
         payload: Dict[str, Any] = {
             "method": request.method,
             "path": request.url.path,
@@ -414,7 +454,9 @@ class AuditMiddleware:
             # The peer the server actually saw...
             "peer_ip": peer_ip,
             # ...and the originating client, resolved from the trusted end.
-            "client_ip": self._client_ip(request, peer_ip),
+            "client_ip": client_ip,
+            # ...and its keyed, stable pseudonym, which outlives the raw address.
+            "ip_hash": self._ip_hash(client_ip),
             "user_agent": request.headers.get("user-agent", "")[:USER_AGENT_LIMIT],
             "host": request.headers.get("host", ""),
             "referer": sanitize_referer(request.headers.get("referer")),
@@ -430,6 +472,13 @@ class AuditMiddleware:
                 payload.setdefault(key, value)
 
         logger.audit(payload)
+
+    def _ip_hash(self, client_ip: Optional[str]) -> Optional[str]:
+        try:
+            return ip_hash(client_ip, self.ip_hash_key)
+        except Exception as exc:  # auditing must never break a request
+            logger.warning(f"ip hash failed: {type(exc).__name__}")
+            return None
 
     def _client_ip(self, request: Request, peer_ip: Optional[str]) -> Optional[str]:
         try:

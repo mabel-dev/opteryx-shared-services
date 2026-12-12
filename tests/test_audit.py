@@ -18,6 +18,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from opteryx_shared_services.audit import AuditMiddleware
+from opteryx_shared_services.audit import ip_hash
 from opteryx_shared_services.audit import resolve_client_ip
 from opteryx_shared_services.audit import unverified_claims
 
@@ -72,6 +73,7 @@ def test_the_payload_is_the_agreed_shape(audited):
         "detail",
         "client_ip",
         "peer_ip",
+        "ip_hash",
         "user_agent",
         "host",
         "referer",
@@ -451,3 +453,43 @@ def test_non_http_traffic_is_passed_through_unaudited(audited):
         client.get("/thing")
 
     assert len([r for r in records if "_warning" not in r]) == 1
+
+
+KEY = b"0123456789abcdef-test-key"
+
+
+def test_ip_hash_is_stable_keyed_and_128_bits():
+    a = ip_hash("203.0.113.9", KEY)
+    assert a == ip_hash("203.0.113.9", KEY)
+    assert len(a) == 32 and int(a, 16) >= 0
+    assert a != ip_hash("203.0.113.10", KEY)
+    assert a != ip_hash("203.0.113.9", KEY + b"x")
+
+
+def test_ip_hash_has_no_unkeyed_fallback():
+    assert ip_hash("203.0.113.9", None) is None
+    assert ip_hash("203.0.113.9", b"") is None
+    assert ip_hash(None, KEY) is None
+
+
+def test_the_record_carries_ip_hash_when_a_key_is_configured(audited, monkeypatch):
+    monkeypatch.setenv("OPTERYX_IP_HASH_KEY", KEY.decode())
+    client, records = audited(_ok)
+    client.get("/thing", headers={"x-forwarded-for": "1.2.3.4,203.0.113.9"})
+    assert records[0]["client_ip"] == "203.0.113.9"
+    assert records[0]["ip_hash"] == ip_hash("203.0.113.9", KEY)
+    assert KEY.decode() not in str(records[0])
+
+
+def test_no_key_means_a_null_ip_hash(audited, monkeypatch):
+    monkeypatch.delenv("OPTERYX_IP_HASH_KEY", raising=False)
+    client, records = audited(_ok)
+    client.get("/thing")
+    assert records[0]["ip_hash"] is None
+
+
+def test_a_short_key_is_ignored(audited, monkeypatch):
+    monkeypatch.setenv("OPTERYX_IP_HASH_KEY", "short")
+    client, records = audited(_ok)
+    client.get("/thing")
+    assert records[-1]["ip_hash"] is None
