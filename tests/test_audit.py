@@ -493,3 +493,26 @@ def test_a_short_key_is_ignored(audited, monkeypatch):
     client, records = audited(_ok)
     client.get("/thing")
     assert records[-1]["ip_hash"] is None
+
+
+def test_ipv6_is_hashed_by_its_slash_64():
+    # Privacy extensions rotate the interface identifier within one /64.
+    a = ip_hash("2a02:6ea0:e606:3591::24", KEY)
+    assert a == ip_hash("2a02:6ea0:e606:3591:dead:beef:1234:5678", KEY)
+    assert a == ip_hash("2a02:6ea0:e606:3591::", KEY)
+    # A different /64, even one bit away, is a different subnet.
+    assert a != ip_hash("2a02:6ea0:e606:3590::24", KEY)
+    assert a != ip_hash("2a02:6ea0:e607:3591::24", KEY)
+
+
+def test_ipv4_is_hashed_whole_and_unchanged():
+    import hashlib
+    import hmac
+
+    expected = hmac.new(KEY, b"203.0.113.9", hashlib.sha256).hexdigest()[:32]
+    assert ip_hash("203.0.113.9", KEY) == expected
+    assert ip_hash("203.0.113.9", KEY) != ip_hash("203.0.113.10", KEY)
+
+
+def test_an_unparseable_address_is_hashed_as_given_not_dropped():
+    assert ip_hash("not-an-ip", KEY) == ip_hash("not-an-ip", KEY) is not None

@@ -37,7 +37,8 @@ peer) and, for a known proxy in front of Google such as Cloudflare,
 those ranges are skipped leftward until the first address that is not. The
 header is never read from the left.
 
-`ip_hash` is a keyed pseudonym of `client_ip` (HMAC-SHA256, truncated to 128 bits),
+`ip_hash` is a keyed pseudonym of `client_ip` (HMAC-SHA256, truncated to 128 bits;
+IPv6 is hashed by its /64, IPv4 whole),
 for long-term statistics once raw addresses are deleted. The key comes from
 `OPTERYX_IP_HASH_KEY` (at least 16 bytes; never logged). With no key the field is
 null: there is no unkeyed fallback. Rotating the key breaks continuity, so rotate
@@ -190,18 +191,36 @@ IP_HASH_KEY_ENV = "OPTERYX_IP_HASH_KEY"
 IP_HASH_MIN_KEY_BYTES = 16
 
 
+def _hash_subject(ip: str) -> str:
+    """What is hashed for `ip`: an IPv4 address as is, an IPv6 address as its /64.
+
+    A /64 is one subnet, which is what one household or site holds, and a host
+    inside it rotates its interface identifier (privacy extensions) every day or
+    so. Hashing the whole address would count each rotation as a new visitor.
+    """
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if address.version == 6:
+        return str(ipaddress.ip_network((address, 64), strict=False))
+    return ip
+
+
 def ip_hash(ip: Optional[str], key: Optional[bytes]) -> Optional[str]:
     """A keyed, stable pseudonym for a client address: HMAC-SHA256, 128 bits, hex.
 
     Stable so that long-term statistics (unique and returning clients) survive the
     raw address being deleted; keyed so that the 2**32 IPv4 space cannot be
-    enumerated to reverse it. Returns None without a key: there is deliberately no
-    unkeyed fallback, because an unsalted hash of an address is the address.
-    The input is the canonical address `resolve_client_ip` produced.
+    enumerated to reverse it. IPv6 is hashed by its /64 (see `_hash_subject`), so
+    every address in one subnet has the same hash; IPv4 is hashed whole.
+    Returns None without a key: there is deliberately no unkeyed fallback,
+    because an unsalted hash of an address is the address. The input is the
+    canonical address `resolve_client_ip` produced.
     """
     if not ip or not key:
         return None
-    return hmac.new(key, ip.encode("ascii", "ignore"), hashlib.sha256).hexdigest()[:32]
+    return hmac.new(key, _hash_subject(ip).encode("ascii", "ignore"), hashlib.sha256).hexdigest()[:32]
 
 
 def _env_ip_hash_key() -> Optional[bytes]:
