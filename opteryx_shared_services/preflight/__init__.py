@@ -89,6 +89,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version
 from typing import Any
 from typing import Callable
 from typing import Dict
@@ -142,12 +144,39 @@ CACHE_TTL_SECONDS = 300.0
 # whatever the caller's permissions were.
 PROBE_DOCUMENT = "_healthcheck_probe"
 
+# Our own libraries only: `/health` is unauthenticated, and third-party versions
+# would tell a stranger which known vulnerabilities to try.
+REPORTED_LIBRARIES = (
+    "opteryx-core",
+    "opteryx-catalog",
+    "opteryx-iceberg",
+    "opteryx-access",
+    "opteryx-shared-services",
+)
+
 # Where a bucket write probe puts its object. Deleted immediately afterwards;
 # the prefix exists so a bucket lifecycle rule can mop up if the service account
 # cannot delete what it creates (see `gcs_write`).
 PROBE_PREFIX = "_healthcheck/"
 
 DEFAULT_DATABASE = "(default)"
+
+
+@lru_cache(maxsize=1)
+def library_versions() -> Dict[str, str]:
+    """The installed version of each of our libraries; one not installed is left out."""
+    versions = {}
+    for name in REPORTED_LIBRARIES:
+        try:
+            versions[name] = version(name)
+        except PackageNotFoundError:
+            continue
+    return versions
+
+
+def _build() -> Dict[str, Any]:
+    """What is running. `revision` is Cloud Run's own name for it, None elsewhere."""
+    return {"revision": os.environ.get("K_REVISION"), "versions": library_versions()}
 
 
 @dataclass(frozen=True)
@@ -634,7 +663,7 @@ class Preflight:
         `CACHE_TTL_SECONDS` before the alert module's own cooloff even applies.
         """
         if not checks_enabled():
-            return True, {"status": "ok", "checks": "disabled"}
+            return True, {"status": "ok", "checks": "disabled", **_build()}
 
         with self._lock:
             cached = self._cached
@@ -655,6 +684,7 @@ class Preflight:
             # Included because "the config document did not load" is the
             # explanation for most of the ways the checks above fail.
             "config": config_status(),
+            **_build(),
             "cached_age_seconds": 0.0,
         }
 
@@ -674,6 +704,11 @@ class Preflight:
         uvicorn child down -- see this module's docstring for why that is a
         backstop rather than the guarantee.
         """
+        # Logged as well as served: the worker has no `/health` to ask.
+        build = _build()
+        libraries = ", ".join(f"{name} {found}" for name, found in build["versions"].items())
+        logger.info(f"{self.component} revision {build['revision']} running {libraries}")
+
         if not checks_enabled():
             logger.warning(
                 "startup dependency checks are DISABLED (HEALTH_DEPENDENCY_CHECKS=false); "

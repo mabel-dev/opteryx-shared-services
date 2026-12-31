@@ -8,6 +8,7 @@ so the query front doors and the submit-time estimate cannot disagree about
 what is charged.
 
 - ``public`` -- curated open data, free to read.
+- ``samples`` -- sample data (TPC-H), free to read like ``public``.
 - ``job`` -- a job's own results, read back by the person who ran it. The
   statement that produced them was billed when it ran; reading its output again
   is not new work on anyone's data.
@@ -18,9 +19,12 @@ Pure: no I/O. Workspace names are compared lower-cased by the engine.
 from __future__ import annotations
 
 PUBLIC_WORKSPACE = "public"
+SAMPLES_WORKSPACE = "samples"
 JOB_RESULTS_WORKSPACE = "job"
 
-UNBILLED_WORKSPACES: frozenset[str] = frozenset({PUBLIC_WORKSPACE, JOB_RESULTS_WORKSPACE})
+UNBILLED_WORKSPACES: frozenset[str] = frozenset(
+    {PUBLIC_WORKSPACE, SAMPLES_WORKSPACE, JOB_RESULTS_WORKSPACE}
+)
 
 
 def unbilled_workspaces() -> frozenset[str]:

@@ -112,6 +112,53 @@ def test_checks_can_be_switched_off(config):
     assert payload["checks"] == "disabled"
 
 
+# --- what is running --------------------------------------------------------
+
+
+@pytest.fixture
+def installed(monkeypatch):
+    """Two of our libraries installed, on a known Cloud Run revision."""
+    found = {"opteryx-core": "1.2.3", "opteryx-catalog": "4.5.6", "requests": "9.9.9"}
+
+    def version(name):
+        if name not in found:
+            raise preflight.PackageNotFoundError(name)
+        return found[name]
+
+    monkeypatch.setattr(preflight, "version", version)
+    monkeypatch.setenv("K_REVISION", "jobs-00042-abc")
+    preflight.library_versions.cache_clear()
+    yield {"opteryx-core": "1.2.3", "opteryx-catalog": "4.5.6"}
+    preflight.library_versions.cache_clear()
+
+
+@pytest.mark.parametrize("check", [_ok(), _bad()])
+def test_health_names_the_revision_and_our_installed_libraries(installed, check):
+    """Only ours, and only those installed; reported when unhealthy too."""
+    _, payload = Preflight("jobs", (check,)).readiness(force=True)
+
+    assert payload["versions"] == installed
+    assert payload["revision"] == "jobs-00042-abc"
+
+
+def test_versions_are_reported_with_the_checks_switched_off(installed, config):
+    config(HEALTH_DEPENDENCY_CHECKS="false")
+
+    _, payload = Preflight("jobs", (_ok(),)).readiness()
+
+    assert payload["versions"] == installed
+
+
+def test_startup_logs_the_versions(installed, monkeypatch):
+    """The worker has no `/health`, so its log is where they are found."""
+    lines = []
+    monkeypatch.setattr(preflight.logger, "info", lines.append)
+
+    Preflight("worker", (_ok(),)).run_startup_checks()
+
+    assert "worker revision jobs-00042-abc running opteryx-core 1.2.3, opteryx-catalog 4.5.6" in lines
+
+
 # --- startup ----------------------------------------------------------------
 
 

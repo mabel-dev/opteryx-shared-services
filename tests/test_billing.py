@@ -310,8 +310,8 @@ def test_cached_account_reads_once_per_ttl():
 from opteryx_shared_services.billing import unbilled  # noqa: E402
 
 
-def test_unbilled_workspaces_are_public_and_job_results():
-    assert unbilled.unbilled_workspaces() == frozenset({"public", "job"})
+def test_unbilled_workspaces_are_public_samples_and_job_results():
+    assert unbilled.unbilled_workspaces() == frozenset({"public", "samples", "job"})
 
 
 @pytest.mark.parametrize(
