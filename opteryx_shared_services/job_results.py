@@ -17,7 +17,8 @@ over a catalog dataset::
     gs://{bucket}/{job_id}/trace.symbols.json       the trace's symbol tables
 
 The bucket is never named here. It comes from the caller, which reads it from
-configuration.
+configuration: a plain name is a Google bucket, ``s3://name`` one in S3, where
+every path above starts ``s3://`` instead.
 
 Access
 ------
@@ -52,13 +53,22 @@ TRACE_SPANS_FILE = "trace.spans.bin"
 TRACE_SYMBOLS_FILE = "trace.symbols.json"
 
 
+_BUCKET_PATTERN = re.compile(r"(?:s3://)?[^/:\s]+\Z")
+
+
 def result_prefix(bucket: str, job_id: str) -> str:
-    """``gs://{bucket}/{job_id}``: the prefix every file of one job's results is under."""
+    """``gs://{bucket}/{job_id}``: the prefix every file of one job's results is under.
+
+    A ``bucket`` of ``s3://{name}`` gives ``s3://{name}/{job_id}``.
+    """
     if not bucket:
         raise ValueError("a results bucket is required; read it from configuration")
+    if not _BUCKET_PATTERN.match(bucket):
+        raise ValueError(f"not a results bucket: {bucket!r}; give a name, or s3:// and a name")
     if not is_valid_job_id(job_id):
         raise ValueError(f"not a job id: {job_id!r}")
-    return f"gs://{bucket}/{job_id}"
+    root = bucket if bucket.startswith("s3://") else f"gs://{bucket}"
+    return f"{root}/{job_id}"
 
 
 def data_path(bucket: str, job_id: str, part_index: int) -> str:

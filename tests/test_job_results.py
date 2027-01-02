@@ -56,14 +56,21 @@ class _FakeFirestore:
 # --- layout ------------------------------------------------------------------
 
 
-def test_layout_paths():
-    prefix = f"gs://{BUCKET}/{JOB_ID}"
-    assert jr.result_prefix(BUCKET, JOB_ID) == prefix
-    assert jr.data_path(BUCKET, JOB_ID, 3) == f"{prefix}/data/part-0003.parquet"
-    assert jr.manifest_path(BUCKET, JOB_ID) == f"{prefix}/manifest.parquet"
-    assert jr.catalog_path(BUCKET, JOB_ID) == f"{prefix}/catalog.json"
-    assert jr.trace_spans_path(BUCKET, JOB_ID) == f"{prefix}/trace.spans.bin"
-    assert jr.trace_symbols_path(BUCKET, JOB_ID) == f"{prefix}/trace.symbols.json"
+@pytest.mark.parametrize("bucket, root", [(BUCKET, f"gs://{BUCKET}"), (f"s3://{BUCKET}",) * 2])
+def test_layout_paths(bucket, root):
+    prefix = f"{root}/{JOB_ID}"
+    assert jr.result_prefix(bucket, JOB_ID) == prefix
+    assert jr.data_path(bucket, JOB_ID, 3) == f"{prefix}/data/part-0003.parquet"
+    assert jr.manifest_path(bucket, JOB_ID) == f"{prefix}/manifest.parquet"
+    assert jr.catalog_path(bucket, JOB_ID) == f"{prefix}/catalog.json"
+    assert jr.trace_spans_path(bucket, JOB_ID) == f"{prefix}/trace.spans.bin"
+    assert jr.trace_symbols_path(bucket, JOB_ID) == f"{prefix}/trace.symbols.json"
+
+
+@pytest.mark.parametrize("bad", ["s3://", "s3://b/", "s3://b/folder", "b/folder", "gs://b", "http://b"])
+def test_layout_refuses_a_bucket_it_cannot_place(bad):
+    with pytest.raises(ValueError, match="not a results bucket"):
+        jr.result_prefix(bad, JOB_ID)
 
 
 def test_layout_needs_a_bucket():
