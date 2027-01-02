@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opteryx-shared-services"
-version = "0.3.15"
+version = "0.3.16"
 description = "Shared capabilities for Opteryx platform services"
 readme = { file = "README.md", content-type = "text/markdown" }
 authors = [
@@ -42,7 +42,29 @@ secrets = ["google-cloud-secret-manager==2.*"]
 # `audit` is ASGI middleware, so it needs starlette -- but only that module
 # does, and a service importing only `config` must not pull a web framework.
 web = ["starlette>=0.37"]
+# `workspace_resolver` maps a workspace to the engine's connectors, so it needs the engine.
+# Only the services that query import it.
+resolver = [
+    "opteryx-core>=27.1.4129",
+    "opteryx-catalog[kms]>=0.4.238",
+    "opteryx-iceberg>=0.2.17",
+]
 test = ["pytest", "starlette>=0.37", "httpx"]
+
+# Our own tests take the `resolver` packages from Artifact Registry, where gar-* tags publish.
+# uv reads this; pip ignores it. Nothing of it is in the published package. Credentials:
+# UV_INDEX_OPTERYX_WHEELS_USERNAME (`oauth2accesstoken`) and UV_INDEX_OPTERYX_WHEELS_PASSWORD
+# (`gcloud auth print-access-token`).
+[[tool.uv.index]]
+name = "opteryx-wheels"
+url = "https://us-east1-python.pkg.dev/mabeldev/opteryx-wheels/simple/"
+explicit = true
+authenticate = "always"
+
+[tool.uv.sources]
+opteryx-core = { index = "opteryx-wheels" }
+opteryx-catalog = { index = "opteryx-wheels" }
+opteryx-iceberg = { index = "opteryx-wheels" }
 
 [tool.setuptools.packages.find]
 include = ["opteryx_shared_services*"]

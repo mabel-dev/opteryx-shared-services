@@ -40,4 +40,44 @@ jobs:
         python -m pip install -e ".[test,storage,secrets,web]"
 
     - name: test
-      run: python -m pytest tests/ -v --durations=10
+      # tests/test_workspace_resolver.py needs the engine: the job below runs it.
+      run: python -m pytest tests/ -v --durations=10 --ignore=tests/test_workspace_resolver.py
+
+  # `workspace_resolver` against the real connectors. 3.14 only: Artifact Registry has the
+  # engine for no other, and it is what production runs.
+  resolver:
+    name: workspace resolver
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # Workload Identity, to read Artifact Registry
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+
+    - name: Authenticate to Google Cloud (the registry is private)
+      # Token only: no credentials file, so no test can reach production data.
+      id: registry
+      uses: google-github-actions/auth@v3
+      with:
+        workload_identity_provider: projects/762690895289/locations/global/workloadIdentityPools/github/providers/github
+        service_account: gh-wheels@mabeldev.iam.gserviceaccount.com
+        token_format: access_token
+        create_credentials_file: false
+        export_environment_variables: false
+
+    - name: deps
+      # uv, not pip: pip ignores [tool.uv.sources] and would look on PyPI.
+      env:
+        UV_INDEX_OPTERYX_WHEELS_USERNAME: oauth2accesstoken
+        UV_INDEX_OPTERYX_WHEELS_PASSWORD: ${{ steps.registry.outputs.access_token }}
+      run: |
+        python -m pip install -U pip uv
+        python -m uv pip install --system -e ".[test,resolver]"
+
+    - name: test
+      run: python -m pytest tests/test_workspace_resolver.py -v

@@ -18,6 +18,8 @@ repos and had silently diverged there:
 | `opteryx_shared_services.billing` | the billing rules every query front door enforces: the effective plan, the suspended/spend-cap block, and the free tier's daily allowance |
 | `opteryx_shared_services.job_results` | where a job's results are stored, how long they are kept, and who may read them: a missing job and somebody else's job get the same answer |
 | `opteryx_shared_services.platform_mode` | the platform maintenance switch (`operational` / `read_only` / `reject` / `queue`) and the one matrix of what each service refuses in each mode |
+| `opteryx_shared_services.regions` | which regions exist, and the refusal a service gives for a workspace in another one |
+| `opteryx_shared_services.workspace_resolver` | which metastore a workspace links to, and the connector that reads it. Needs the `resolver` extra |
 
 Nothing is imported by the top-level package. A service that needs only
 configuration must not pay for a Firestore, GCS or Secret Manager import it
@@ -316,7 +318,8 @@ probes import their clients lazily, inside the probe that needs them:
 pip install "opteryx-shared-services[storage,secrets,web]"
 ```
 
-`web` is `starlette`, needed only by `audit`.
+`web` is `starlette`, needed only by `audit`. `resolver` is opteryx-core, opteryx-catalog and
+opteryx-iceberg, needed only by `workspace_resolver`; install it with uv, from Artifact Registry.
 
 ## Releasing
 
@@ -327,5 +330,8 @@ Tag `version-<pyproject version>`. The workflow gates on the full test matrix
 
 ```bash
 python -m pip install -e ".[test,storage,secrets,web]"
-python -m pytest tests -q
+python -m pytest tests -q --ignore=tests/test_workspace_resolver.py
 ```
+
+`tests/test_workspace_resolver.py` needs the `resolver` extra, whose Linux builds are in our Artifact
+Registry for Python 3.14 only, so CI runs it in a job of its own.
