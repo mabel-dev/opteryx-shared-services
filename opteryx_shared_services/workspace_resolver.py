@@ -31,7 +31,6 @@ import re
 from google.cloud import firestore
 from opteryx.connectors import OpteryxConnector
 from opteryx.connectors import Resolution
-from opteryx.connectors.mabel_connector import create_gcs_mabel_connector
 from opteryx.connectors.postgres_connector import PostgresConnector
 from opteryx_catalog import OpteryxCatalog
 from opteryx_catalog.binding import read_catalog_binding
@@ -64,7 +63,6 @@ class WrongRegionError(WorkspaceResolutionError):
 # metastore: PostgresConnector asks the database itself.
 KINDS = {
     "iceberg": (OpteryxConnector, IcebergMetastore),
-    "mabel": (create_gcs_mabel_connector, None),
     "postgres": (PostgresConnector, None),
 }
 
